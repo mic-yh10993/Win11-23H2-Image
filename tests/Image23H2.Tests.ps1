@@ -105,6 +105,16 @@ Describe '23H2 image script' {
         $script:script | Should -Match "Edition 'Professional'"
     }
 
+    It 'ships the aria2 verifier replacement Repair-UupAria2Script defaults to' {
+        # run 47287969853 died here: the file was missing from the new repo,
+        # so Assert-PathExists threw before the converter ever ran.
+        $replacement = Join-Path $repoRoot 'src/build/uup/get_aria2.ps1'
+        Test-Path -LiteralPath $replacement | Should -BeTrue
+        $replacementContent = Get-Content -LiteralPath $replacement -Raw
+        $replacementContent | Should -Match 'b9cd71b275af11b63c33457b0f43f2f2675937070c563e195f223efd7fa4c74b'
+        $replacementContent | Should -Match '\[System\.Security\.Cryptography\.SHA256\]::Create\(\)'
+    }
+
     It 'splits install.wim with wimlib at 1900 MB per part and requires at least 2 parts' {
         $script:script | Should -Match 'wimlib-imagex split'
         $script:script | Should -Match '\$SplitSizeMb = 1900'
