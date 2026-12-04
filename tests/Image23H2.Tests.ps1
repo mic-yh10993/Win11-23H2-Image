@@ -31,7 +31,7 @@ Describe '23H2 image workflow' {
         $script:workflow | Should -Match 'wimlib-imagex not found on PATH after installing wimlib'
     }
 
-    It 'does not install the ADK or oscdimg (no ISO is built here)' {
+    It 'does not install the ADK or oscdimg (the ISO comes from the converter, not oscdimg)' {
         # The workflow's own comment names the tools it deliberately
         # skips, so assert on the install commands, not the bare words.
         $script:workflow | Should -Not -Match 'choco install windows-adk'
@@ -146,9 +146,117 @@ Describe '23H2 image script' {
         $script:script | Should -Match 'WimBuilder2 base image'
     }
 
-    It 'never uploads the whole ISO or the unsplit install.wim' {
+    It 'deletes the whole ISO and the unsplit install.wim after chunking them' {
         $script:script | Should -Match 'removed source ISO'
         $script:script | Should -Match 'removed unsplit install\.wim'
         $script:script | Should -Match '23h2-image-manifest\.json'
+    }
+}
+
+Describe 'byte-split chunk helpers' {
+    BeforeAll {
+        . (Join-Path $repoRoot 'src/build/lib/Common.ps1')
+    }
+
+    It 'splits a file into numbered chunks and joins them back byte-identical' {
+        $source = Join-Path $TestDrive 'sample.bin'
+        $bytes = New-Object byte[] 3072
+        (New-Object System.Random 42).NextBytes($bytes)
+        [System.IO.File]::WriteAllBytes($source, $bytes)
+        $originalHash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLower()
+
+        $outDir = Join-Path $TestDrive 'chunks'
+        $chunks = @(Split-FileIntoChunks -Path $source -OutDir $outDir -BaseName 'sample.bin' -ChunkSizeBytes 1024)
+        $chunks.Count | Should -Be 3
+        $chunks.Name | Should -Be @('sample.bin.001', 'sample.bin.002', 'sample.bin.003')
+        $chunks.Bytes | Should -Be @(1024, 1024, 1024)
+        foreach ($chunk in $chunks) {
+            $chunk.Sha256 | Should -Match '^[0-9a-f]{64}$'
+        }
+
+        $joined = Join-Path $TestDrive 'joined.bin'
+        $joinedHash = Join-FileChunks -ChunkPaths @($chunks.Path) -Destination $joined
+        $joinedHash | Should -Be $originalHash
+        (Get-FileHash -LiteralPath $joined -Algorithm SHA256).Hash.ToLower() | Should -Be $originalHash
+    }
+
+    It 'drops the empty trailing chunk when the source ends on a chunk boundary' {
+        $source = Join-Path $TestDrive 'exact.bin'
+        $bytes = New-Object byte[] 2048
+        (New-Object System.Random 7).NextBytes($bytes)
+        [System.IO.File]::WriteAllBytes($source, $bytes)
+        $outDir = Join-Path $TestDrive 'exact-chunks'
+        $chunks = @(Split-FileIntoChunks -Path $source -OutDir $outDir -BaseName 'exact.bin' -ChunkSizeBytes 1024)
+        $chunks.Count | Should -Be 2
+        $chunks.Name | Should -Be @('exact.bin.001', 'exact.bin.002')
+    }
+
+    It 'fails free-space checks loudly instead of starting a copy that cannot fit' {
+        Assert-FreeSpace -Path $TestDrive -NeededBytes 1024 -Label 'test space'
+        { Assert-FreeSpace -Path $TestDrive -NeededBytes ([long]::MaxValue - 1GB) -Label 'absurd need' } |
+            Should -Throw '*need*'
+    }
+}
+
+Describe '23H2 byte-split chunks in the build script' {
+    BeforeAll {
+        $script:script = Get-Content -LiteralPath (Join-Path $repoRoot 'src/build/Build-23H2Image.ps1') -Raw
+    }
+
+    It 'byte-splits the unsplit install.wim and the whole ISO at 1900 MB per chunk' {
+        $script:script | Should -Match 'Split-FileIntoChunks'
+        $script:script | Should -Match "BaseName 'install\.wim'"
+        $script:script | Should -Match 'win11-23h2-22631\.2428-zh-cn-professional\.iso'
+        $script:script | Should -Match 'ChunkSizeBytes \(\$SplitSizeMb \* 1MB\)'
+    }
+
+    It 'requires at least 2 chunks for both the install.wim and the ISO' {
+        $script:script | Should -Match '\$wimChunks\.Count -ge 2'
+        $script:script | Should -Match '\$isoChunks\.Count -ge 2'
+    }
+
+    It 'hashes the whole install.wim and ISO before chunking and deletes the originals after' {
+        $script:script | Should -Match '\$installWimHash'
+        $script:script | Should -Match '\$isoHash'
+        $script:script | Should -Match 'removed unsplit install\.wim'
+        $script:script | Should -Match 'removed source ISO'
+    }
+
+    It 'checks free space before each chunking step' {
+        $matches = [regex]::Matches($script:script, 'Assert-FreeSpace')
+        $matches.Count | Should -BeGreaterOrEqual 2
+    }
+
+    It 'verifies the ISO top-level structure with 7z before chunking' {
+        $script:script | Should -Match '7z l'
+        $script:script | Should -Match 'bootmgr'
+        $script:script | Should -Match 'bootx64\.efi'
+        $script:script | Should -Match 'sources/install\.wim'
+        $script:script | Should -Match 'sources/boot\.wim'
+    }
+
+    It 'README carries the copy /b and cat merge commands and both whole-file hashes' {
+        $script:script | Should -Match 'copy /b'
+        $script:script | Should -Match 'cat install\.wim\.00\*'
+        $script:script | Should -Match 'cat win11-23h2-22631\.2428-zh-cn-professional\.iso\.00\*'
+        $script:script | Should -Match 'It must equal ``\$installWimHash``'
+        $script:script | Should -Match 'It must equal ``\$isoHash``'
+    }
+
+    It 'checksums.sha256 lists chunk hashes and the whole-file hashes as comments' {
+        $script:script | Should -Match 'install\.wim \(merged from'
+        $script:script | Should -Match 'iso \(merged from'
+    }
+
+    It 'release asset gate covers the new chunks' {
+        $script:script | Should -Match '\$wimChunks\.Path'
+        $script:script | Should -Match '\$isoChunks\.Path'
+    }
+
+    It 'manifest records both whole-file hashes and both chunk counts' {
+        $script:script | Should -Match 'InstallWimSha256'
+        $script:script | Should -Match 'IsoSha256'
+        $script:script | Should -Match 'WimChunkCount'
+        $script:script | Should -Match 'IsoChunkCount'
     }
 }

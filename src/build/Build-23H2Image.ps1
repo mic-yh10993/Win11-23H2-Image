@@ -25,14 +25,25 @@
       6. split install.wim into < 2 GiB parts (wimlib-imagex split,
          1900 MB per part, --check) — a whole install.wim (~5-6 GB)
          cannot ride a Release asset (2 GiB cap).
-      7. hash every asset, write checksums.sha256 and
-         README-WimBuilder2-23H2.md (merge instructions with the
-         measured Professional index), and a manifest JSON the workflow's
-         Release step consumes.
+      7. byte-split the unsplit install.wim AND the whole converter ISO
+         into 1900 MB chunks (install.wim.001..., <iso>.001...) so the
+         user can also download a single install.wim and the full
+         bootable ISO from the same Release; the ISO structure is
+         verified with 7z first (bootmgr, efi/boot/bootx64.efi,
+         sources/install.wim, sources/boot.wim) and both originals are
+         deleted only after their chunks are written and hashed.
+      8. hash every asset, write checksums.sha256 (chunk hashes plus the
+         whole-file hashes of the merged install.wim and ISO, as comment
+         lines) and README-WimBuilder2-23H2.md (merge instructions with
+         the measured Professional index), and a manifest JSON the
+         workflow's Release step consumes.
 
-    The whole ISO and the unsplit install.wim are deleted after the split
-    is verified: neither may be uploaded (Release asset cap), and the
-    runner disk is better spent elsewhere.
+    The whole ISO and the unsplit install.wim are deleted only after
+    their byte-split chunks are written and hashed: the chunked copies
+    are the release assets, and the runner disk is better spent
+    elsewhere. Chunking order keeps peak disk low — .swm split, then
+    install.wim chunks, then ISO chunks — and every chunking step first
+    asserts enough free space for the file it is about to copy.
 #>
 
 [CmdletBinding()]
@@ -150,9 +161,24 @@ $wims = Get-BaseWims -IsoPath $producedIso.FullName -OutDir $baseDir
 $installWim = $wims.InstallWim
 $bootWim = $wims.BootWim
 
-# The ISO has served its purpose; free the disk before the split.
-Remove-Item -LiteralPath $producedIso.FullName -Force
-Write-SubStep ("removed source ISO {0}" -f $producedIso.Name)
+# Keep the ISO: it is chunked and uploaded below (the full bootable ISO
+# is a release asset). Move it out of the UUP package dir first, then
+# delete the package dir — its downloads are consumed and the disk is
+# needed for the split + chunked copies.
+$isoPath = Join-Path $workDir $producedIso.Name
+Move-Item -LiteralPath $producedIso.FullName -Destination $isoPath -Force
+Remove-Item -LiteralPath $packageDir -Recurse -Force
+Write-SubStep ("moved source ISO to {0}; removed UUP package dir" -f $isoPath)
+
+Write-Step 'verifying the full ISO is bootable-complete'
+$isoListing = & 7z l $isoPath | Out-String
+Assert-True -Condition ($LASTEXITCODE -eq 0) -Message "7z could not list the ISO $isoPath"
+$isoRequired = @('bootmgr', 'efi/boot/bootx64.efi', 'sources/install.wim', 'sources/boot.wim')
+foreach ($entry in $isoRequired) {
+    $escaped = [regex]::Escape($entry.Replace('/', '\'))
+    Assert-True -Condition ($isoListing -match $escaped) -Message "ISO is missing required entry: $entry"
+}
+Write-SubStep ("ISO structure verified: {0}" -f ($isoRequired -join ', '))
 
 $installWimBytes = (Get-Item -LiteralPath $installWim).Length
 $bootWimBytes = (Get-Item -LiteralPath $bootWim).Length
@@ -185,8 +211,37 @@ foreach ($part in $parts) {
     })
     Write-SubStep ("{0}: {1:N0} bytes, SHA256 {2}" -f $part.Name, $part.Length, $hash)
 }
+# The unsplit install.wim itself is a release asset too, as byte-split
+# chunks under the 2 GiB cap. Hash the whole file first (its hash is the
+# post-merge verification value), then chunk it, then delete it.
+$installWimHash = (Get-FileHash -LiteralPath $installWim -Algorithm SHA256).Hash.ToLower()
+Write-SubStep ("install.wim whole-file SHA256 {0}" -f $installWimHash)
+Assert-FreeSpace -Path $outDir -NeededBytes $installWimBytes -Label 'space for install.wim byte chunks'
+$wimChunks = @(Split-FileIntoChunks -Path $installWim -OutDir $outDir -BaseName 'install.wim' -ChunkSizeBytes ($SplitSizeMb * 1MB))
+Assert-True -Condition ($wimChunks.Count -ge 2) -Message (
+    "expected at least 2 install.wim byte chunks in $outDir, found $($wimChunks.Count)")
+foreach ($chunk in $wimChunks) {
+    Write-SubStep ("{0}: {1:N0} bytes, SHA256 {2}" -f $chunk.Name, $chunk.Bytes, $chunk.Sha256)
+}
 Remove-Item -LiteralPath $installWim -Force
-Write-SubStep 'removed unsplit install.wim (split parts are the release assets)'
+Write-SubStep 'removed unsplit install.wim (split parts and byte chunks are the release assets)'
+
+# Same treatment for the whole converter ISO: hash the file, chunk it
+# into < 2 GiB parts, then delete the original. The ISO is the
+# converter's own unmodified output — no files added, no boot changed.
+$isoBytes = (Get-Item -LiteralPath $isoPath).Length
+$isoHash = (Get-FileHash -LiteralPath $isoPath -Algorithm SHA256).Hash.ToLower()
+Write-SubStep ("full ISO whole-file SHA256 {0}" -f $isoHash)
+Assert-FreeSpace -Path $outDir -NeededBytes $isoBytes -Label 'space for ISO byte chunks'
+$isoBaseName = 'win11-23h2-22631.2428-zh-cn-professional.iso'
+$isoChunks = @(Split-FileIntoChunks -Path $isoPath -OutDir $outDir -BaseName $isoBaseName -ChunkSizeBytes ($SplitSizeMb * 1MB))
+Assert-True -Condition ($isoChunks.Count -ge 2) -Message (
+    "expected at least 2 ISO byte chunks in $outDir, found $($isoChunks.Count)")
+foreach ($chunk in $isoChunks) {
+    Write-SubStep ("{0}: {1:N0} bytes, SHA256 {2}" -f $chunk.Name, $chunk.Bytes, $chunk.Sha256)
+}
+Remove-Item -LiteralPath $isoPath -Force
+Write-SubStep ("removed source ISO {0} (byte chunks are the release assets)" -f (Split-Path -Leaf $isoPath))
 
 $bootCopy = Join-Path $outDir 'boot.wim'
 Copy-Item -LiteralPath $bootWim -Destination $bootCopy -Force
@@ -195,6 +250,10 @@ Write-SubStep ("boot.wim: {0:N0} bytes, SHA256 {1}" -f $bootWimBytes, $bootHash)
 
 # README first (it carries the measured per-part sizes and hashes), so
 # its own hash can then join checksums.sha256.
+$wimChunkLines = @($wimChunks | ForEach-Object { "- ``$($_.Name)`` — $($_.Bytes) bytes, SHA256 ``$($_.Sha256)``" }) -join "`n"
+$isoChunkLines = @($isoChunks | ForEach-Object { "- ``$($_.Name)`` — $($_.Bytes) bytes, SHA256 ``$($_.Sha256)``" }) -join "`n"
+$wimChunkJoin = ($wimChunks.Name -join '+')
+$isoChunkJoin = ($isoChunks.Name -join '+')
 $readmePath = Join-Path $outDir 'README-WimBuilder2-23H2.md'
 $partLines = @($partRecords | ForEach-Object { "- ``$($_.Name)`` — $($_.Bytes) bytes, SHA256 ``$($_.Sha256)``" }) -join "`n"
 $readme = @"
@@ -240,6 +299,78 @@ It must list Windows 11 Pro, version 10.0.22631.2428, amd64. Check the
 part hashes against checksums.sha256 first
 (``certutil -hashfile <file> SHA256`` or ``Get-FileHash``).
 
+## Single install.wim as byte-split parts
+
+Prefer a single install.wim over the .swm split above? Merge the byte
+chunks back first — all ``install.wim.00*`` files must be in the same
+folder:
+
+$wimChunkLines
+
+Windows:
+
+```
+copy /b $wimChunkJoin install.wim
+```
+
+Linux:
+
+```
+cat install.wim.00* > install.wim
+```
+
+Then verify the merged file before using it:
+
+```
+certutil -hashfile install.wim SHA256
+```
+
+It must equal ``$installWimHash``. Then check the image:
+
+```
+Dism /Get-WimInfo /WimFile:install.wim
+```
+
+It must list Windows 11 Pro, version 10.0.22631.2428, amd64, image
+index $proIndex. Check the chunk hashes against checksums.sha256 first
+(``certutil -hashfile <file> SHA256`` or ``Get-FileHash``).
+
+## Full bootable ISO as byte-split parts
+
+The complete ISO the UUP converter produced — unmodified, no files
+added, boot untouched. Merge the byte chunks back first — all
+``win11-23h2-22631.2428-zh-cn-professional.iso.00*`` files must be in
+the same folder:
+
+$isoChunkLines
+
+Windows:
+
+```
+copy /b $isoChunkJoin win11-23h2-22631.2428-zh-cn-professional.iso
+```
+
+Linux:
+
+```
+cat win11-23h2-22631.2428-zh-cn-professional.iso.00* > win11-23h2-22631.2428-zh-cn-professional.iso
+```
+
+Then verify the merged file:
+
+```
+certutil -hashfile win11-23h2-22631.2428-zh-cn-professional.iso SHA256
+```
+
+It must equal ``$isoHash``. Then list the ISO top level (7-Zip):
+
+```
+7z l win11-23h2-22631.2428-zh-cn-professional.iso
+```
+
+It must contain bootmgr, efi/boot/bootx64.efi, sources/install.wim and
+sources/boot.wim. Check the chunk hashes against checksums.sha256 first.
+
 In WimBuilder2, select the merged install.wim as the source. The
 boot.wim attached here is the native sources\boot.wim from the UUP ISO;
 use it as the WimBuilder2 project requires.
@@ -255,12 +386,22 @@ foreach ($record in $partRecords) {
 }
 $checksumLines += ("{0}  boot.wim" -f $bootHash)
 $checksumLines += ("{0}  README-WimBuilder2-23H2.md" -f $readmeHash)
+foreach ($chunk in $wimChunks) {
+    $checksumLines += ("{0}  {1}" -f $chunk.Sha256, $chunk.Name)
+}
+foreach ($chunk in $isoChunks) {
+    $checksumLines += ("{0}  {1}" -f $chunk.Sha256, $chunk.Name)
+}
+# Whole-file hashes of the merged files, as comment lines: they verify
+# the result of the merge, not a file shipped in this folder.
+$checksumLines += ("# install.wim (merged from {0}): {1}" -f ($wimChunks.Name -join ', '), $installWimHash)
+$checksumLines += ("# win11-23h2-22631.2428-zh-cn-professional.iso (merged from {0}): {1}" -f ($isoChunks.Name -join ', '), $isoHash)
 $checksumLines | Set-Content -LiteralPath $checksumsPath -Encoding ASCII
 
 # Release asset gate: every asset must be non-empty and under GitHub's
 # 2 GiB per-asset cap. Over the cap fails the build here — never silently
 # skip an asset (the user would download an incomplete image).
-$assetPaths = @($parts.FullName) + @($bootCopy, $checksumsPath, $readmePath)
+$assetPaths = @($parts.FullName) + @($wimChunks.Path) + @($isoChunks.Path) + @($bootCopy, $checksumsPath, $readmePath)
 foreach ($asset in $assetPaths) {
     $size = (Get-Item -LiteralPath $asset).Length
     Assert-True -Condition ($size -gt 0) -Message "release asset is empty: $asset"
@@ -273,6 +414,8 @@ $runNumber = if ($env:GITHUB_RUN_NUMBER) { $env:GITHUB_RUN_NUMBER } else { 'loca
 $tag = "win11-23h2-22631.2428-zh-cn-professional-20261204-r$runNumber"
 $title = 'Windows 11 23H2 (22631.2428) zh-CN Professional — WimBuilder2 base image'
 $assetLines = @($partRecords | ForEach-Object { "$($_.Name): $($_.Bytes) bytes, SHA256 $($_.Sha256)" }) -join "`n"
+$wimChunkNoteLines = @($wimChunks | ForEach-Object { "$($_.Name): $($_.Bytes) bytes, SHA256 $($_.Sha256)" }) -join "`n"
+$isoChunkNoteLines = @($isoChunks | ForEach-Object { "$($_.Name): $($_.Bytes) bytes, SHA256 $($_.Sha256)" }) -join "`n"
 $notes = @"
 Windows 11 23H2 (22631.2428) zh-CN Professional base image for WimBuilder2, run $runNumber.
 UUP uuid 2871d66d-99c8-4ca9-932a-b1e007bea7ea; Professional image index $proIndex.
@@ -280,6 +423,17 @@ install.wim as built: $installWimBytes bytes (split into $($parts.Count) parts).
 boot.wim: $bootWimBytes bytes, SHA256 $bootHash.
 
 $assetLines
+
+Single install.wim as byte-split chunks (merge with copy /b or cat, verify
+against SHA256 $installWimHash, then Dism /Get-WimInfo):
+
+$wimChunkNoteLines
+
+Full bootable ISO as byte-split chunks (merge with copy /b or cat, verify
+against SHA256 $isoHash, then 7z l must list bootmgr, efi/boot/bootx64.efi,
+sources/install.wim, sources/boot.wim):
+
+$isoChunkNoteLines
 
 WimBuilder2 cannot use the split files directly: merge them back into a
 single install.wim first — see README-WimBuilder2-23H2.md for the DISM /
@@ -298,6 +452,12 @@ $manifestPath = Join-Path $outDir '23h2-image-manifest.json'
     BootWimBytes    = $bootWimBytes
     BootWimSha256   = $bootHash
     PartCount       = $parts.Count
+    InstallWimSha256 = $installWimHash
+    IsoBytes        = $isoBytes
+    IsoSha256       = $isoHash
+    IsoTopLevel     = @($isoRequired)
+    WimChunkCount   = $wimChunks.Count
+    IsoChunkCount   = $isoChunks.Count
     Assets          = @($assetPaths)
 } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
 
@@ -307,15 +467,23 @@ if ($env:GITHUB_ENV) {
         "IMAGE23H2_MANIFEST=$manifestPath"
         "IMAGE23H2_PRO_INDEX=$proIndex"
         "IMAGE23H2_INSTALL_WIM_BYTES=$installWimBytes"
+        "IMAGE23H2_INSTALL_WIM_SHA256=$installWimHash"
+        "IMAGE23H2_ISO_BYTES=$isoBytes"
+        "IMAGE23H2_ISO_SHA256=$isoHash"
     ) | Add-Content -LiteralPath $env:GITHUB_ENV
 }
 
-Write-Step ("23H2 image ready: tag $tag, $($parts.Count) split parts, Professional index $proIndex")
+Write-Step ("23H2 image ready: tag $tag, $($parts.Count) split parts, $($wimChunks.Count) install.wim chunks, $($isoChunks.Count) ISO chunks, Professional index $proIndex")
 return [pscustomobject]@{
     Tag             = $tag
     ManifestPath    = $manifestPath
     ProIndex        = $proIndex
     InstallWimBytes = $installWimBytes
+    InstallWimSha256 = $installWimHash
+    IsoBytes        = $isoBytes
+    IsoSha256       = $isoHash
     PartCount       = $parts.Count
+    WimChunkCount   = $wimChunks.Count
+    IsoChunkCount   = $isoChunks.Count
     Assets          = @($assetPaths)
 }

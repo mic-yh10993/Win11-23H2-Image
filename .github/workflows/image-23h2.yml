@@ -3,8 +3,10 @@ name: Build 23H2 base image
 run-name: "23H2 image 22631.2428 zh-CN professional"
 
 # Task 1 (user decision 2026-12-03): build the Windows 11 23H2
-# (22631.2428) zh-CN Professional image from UUP dump, split install.wim
-# into < 2 GiB parts, and publish it as a Release for WimBuilder2.
+# (22631.2428) zh-CN Professional image from UUP dump and publish it as
+# a Release for WimBuilder2: the install.wim split parts, the unsplit
+# install.wim as < 2 GiB byte-split chunks, the full converter ISO as
+# < 2 GiB byte-split chunks, boot.wim, checksums and the README.
 # Standalone workflow on purpose: it must not touch build.yml or the
 # MIC-PE mainline. Manual dispatch only.
 on:
@@ -42,9 +44,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
 
-          # 7-Zip extracts install.wim / boot.wim from the ISO; wimlib
-          # resolves the Professional index and splits install.wim.
-          # No windows-adk / oscdimg here: this job never builds an ISO.
+          # 7-Zip extracts install.wim / boot.wim from the ISO and lists
+          # the ISO top level; wimlib resolves the Professional index
+          # and splits install.wim. No windows-adk / oscdimg here: the
+          # ISO is the UUP converter's own output, never rebuilt or
+          # modified by this job.
           # Both tools are called by bare name later, so verify each one
           # resolves right after the install attempt and fail here
           # instead of much later at first use. choco refreshes the
@@ -70,15 +74,20 @@ jobs:
         shell: pwsh
         run: |
           # UUP download + conversion takes 40-90 minutes; the script
-          # pins the exact 23H2 uuid, splits install.wim, hashes every
-          # asset and writes the manifest the Release step consumes.
+          # pins the exact 23H2 uuid, splits install.wim, byte-splits
+          # the unsplit install.wim and the whole ISO into < 2 GiB
+          # chunks, hashes every asset and writes the manifest the
+          # Release step consumes.
           ./src/build/Build-23H2Image.ps1
 
       - name: Upload 23H2 image to Release
         # The Release is the deliverable: the split install.wim parts,
-        # boot.wim, checksums and the WimBuilder2 README. The whole ISO
-        # and the unsplit install.wim are never uploaded (both over the
-        # 2 GiB per-asset cap); the build script already deleted them.
+        # the unsplit install.wim as byte-split chunks, the whole
+        # converter ISO as byte-split chunks, boot.wim, checksums and
+        # the WimBuilder2 README. The whole ISO and the unsplit
+        # install.wim ride the Release only as < 2 GiB chunks (both are
+        # over the per-asset cap); the build script deleted the
+        # originals after chunking and hashing them.
         # A failed upload fails the run: without the Release there is
         # nothing for the user to download.
         if: always() && github.event_name == 'workflow_dispatch' && env.IMAGE23H2_MANIFEST != ''
