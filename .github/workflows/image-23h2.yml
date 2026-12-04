@@ -1,0 +1,99 @@
+name: Build 23H2 base image
+
+run-name: "23H2 image 22631.2428 zh-CN professional"
+
+# Task 1 (user decision 2026-12-03): build the Windows 11 23H2
+# (22631.2428) zh-CN Professional image from UUP dump, split install.wim
+# into < 2 GiB parts, and publish it as a Release for WimBuilder2.
+# Standalone workflow on purpose: it must not touch build.yml or the
+# MIC-PE mainline. Manual dispatch only.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: image-23h2-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    name: Build 23H2 image
+    runs-on: windows-2025
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        shell: pwsh
+        run: |
+          . ./src/build/lib/Common.ps1
+          . ./src/build/lib/Disk.ps1
+          $removed = Remove-RunnerBloat
+          Get-PSDrive -PSProvider FileSystem |
+            Where-Object { $_.Free } |
+            ForEach-Object { Write-Host ("{0}  free {1:N1} GB" -f $_.Root, ($_.Free / 1GB)) }
+
+      - name: Install build tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # 7-Zip extracts install.wim / boot.wim from the ISO; wimlib
+          # resolves the Professional index and splits install.wim.
+          # No windows-adk / oscdimg here: this job never builds an ISO.
+          # Both tools are called by bare name later, so verify each one
+          # resolves right after the install attempt and fail here
+          # instead of much later at first use. choco refreshes the
+          # machine PATH on install, so re-read it before verifying.
+          $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
+          if (-not (Test-Path $sevenZip)) {
+            choco install 7zip -y --no-progress
+          }
+          $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path', 'User')
+          if (-not (Get-Command 7z -ErrorAction SilentlyContinue)) {
+            throw '7z not found on PATH after installing 7zip; the image build cannot extract the ISO'
+          }
+
+          if (-not (Get-Command wimlib-imagex -ErrorAction SilentlyContinue)) {
+            choco install wimlib -y --no-progress
+          }
+          $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path', 'User')
+          if (-not (Get-Command wimlib-imagex -ErrorAction SilentlyContinue)) {
+            throw 'wimlib-imagex not found on PATH after installing wimlib; the image build cannot split install.wim'
+          }
+
+      - name: Build 23H2 image
+        shell: pwsh
+        run: |
+          # UUP download + conversion takes 40-90 minutes; the script
+          # pins the exact 23H2 uuid, splits install.wim, hashes every
+          # asset and writes the manifest the Release step consumes.
+          ./src/build/Build-23H2Image.ps1
+
+      - name: Upload 23H2 image to Release
+        # The Release is the deliverable: the split install.wim parts,
+        # boot.wim, checksums and the WimBuilder2 README. The whole ISO
+        # and the unsplit install.wim are never uploaded (both over the
+        # 2 GiB per-asset cap); the build script already deleted them.
+        # A failed upload fails the run: without the Release there is
+        # nothing for the user to download.
+        if: always() && github.event_name == 'workflow_dispatch' && env.IMAGE23H2_MANIFEST != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content -LiteralPath $env:IMAGE23H2_MANIFEST -Raw | ConvertFrom-Json
+          $assets = @($manifest.Assets)
+          foreach ($asset in $assets) {
+            if (-not (Test-Path -LiteralPath $asset)) { throw "release upload: asset not found at '$asset'" }
+            if ((Get-Item -LiteralPath $asset).Length -eq 0) { throw "release upload: asset is empty: '$asset'" }
+          }
+          . ./src/ci/Publish-CleanRelease.ps1
+          Publish-CleanRelease -Tag $manifest.Tag -CoreFiles $assets `
+              -Title $manifest.Title -Notes $manifest.Notes
+          Write-Host ("released {0} with {1} assets" -f $manifest.Tag, $assets.Count)
